@@ -8,23 +8,21 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.*
 import android.content.Intent
-import android.os.Build
-import android.os.Bundle
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowInsets
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.os.*
+import android.view.*
 import android.widget.*
-import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class MainActivity : Activity() {
     private var hid: BluetoothHidDevice? = null
     private var host: BluetoothDevice? = null
     private var buttons = 0
-    private val worker = Executors.newSingleThreadExecutor()
+    private var sticky = 0
+    private var held = 0
+    private val down = mutableListOf<Int>()
+    private val mods = mutableListOf<Pair<TextView, Int>>()
     private lateinit var status: TextView
     private val adapter get() = getSystemService(BluetoothManager::class.java).adapter
 
@@ -33,17 +31,17 @@ class MainActivity : Activity() {
         "05010930093109381581257F750895038106C0C0")
         .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
-        buildScreen()
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        build()
         if (Build.VERSION.SDK_INT >= 31) requestPermissions(
             arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE), 1
         ) else start()
     }
 
-    override fun onRequestPermissionsResult(code: Int, p: Array<out String>, results: IntArray) {
-        if (results.isNotEmpty() && results.all { it == 0 }) start()
-        else status.text = "Bluetooth permission din"
+    override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+        if (r.isNotEmpty() && r.all { it == 0 }) start() else status.text = "Bluetooth permission din"
     }
 
     private fun start() {
@@ -52,206 +50,277 @@ class MainActivity : Activity() {
             return
         }
         adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                val device = proxy as BluetoothHidDevice
-                hid = device
-                val sdp = BluetoothHidDeviceAppSdpSettings(
-                    "iPad Remote", "Keyboard and mouse", "Me",
-                    BluetoothHidDevice.SUBCLASS1_COMBO, descriptor
-                )
-                device.registerApp(sdp, null, null, mainExecutor, callback)
+            override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
+                hid = proxy as BluetoothHidDevice
+                register()
             }
-
-            override fun onServiceDisconnected(profile: Int) {
-                hid = null
-            }
+            override fun onServiceDisconnected(p: Int) { hid = null }
         }, BluetoothProfile.HID_DEVICE)
     }
 
-    private val callback = object : BluetoothHidDevice.Callback() {
-        override fun onAppStatusChanged(device: BluetoothDevice?, registered: Boolean) {
-            status.text = if (registered) "Ready. Connect chapun" else "Register hoyni"
-        }
+    private fun register() {
+        val sdp = BluetoothHidDeviceAppSdpSettings(
+            "iPad Remote", "Keyboard and mouse", "Me",
+            BluetoothHidDevice.SUBCLASS1_COMBO, descriptor
+        )
+        hid?.registerApp(sdp, null, null, mainExecutor, callback)
+    }
 
-        override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
-            if (state == BluetoothProfile.STATE_CONNECTED) {
-                host = device
-                status.text = "Connected: ${device.name}"
-            } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+    override fun onResume() {
+        super.onResume()
+        register()
+    }
+
+    private val callback = object : BluetoothHidDevice.Callback() {
+        override fun onAppStatusChanged(d: BluetoothDevice?, ok: Boolean) {
+            status.text = if (ok) "Ready" else "Register hoyni"
+        }
+        override fun onConnectionStateChanged(d: BluetoothDevice, s: Int) {
+            if (s == BluetoothProfile.STATE_CONNECTED) {
+                host = d
+                status.text = "Connected: ${d.name}"
+            } else if (s == BluetoothProfile.STATE_DISCONNECTED) {
                 host = null
                 status.text = "Disconnected"
             }
         }
+        override fun onGetReport(d: BluetoothDevice, type: Byte, id: Byte, size: Int) {
+            hid?.replyReport(d, type, id, ByteArray(if (id.toInt() == 2) 4 else 8))
+        }
+        override fun onSetReport(d: BluetoothDevice, type: Byte, id: Byte, data: ByteArray) {
+            hid?.reportError(d, BluetoothHidDevice.ERROR_RSP_SUCCESS)
+        }
     }
 
-    private fun chooseDevice() {
+    private fun connect() {
         val list = adapter?.bondedDevices?.toList() ?: return
         AlertDialog.Builder(this).setTitle("iPad select korun")
-            .setItems(list.map { it.name }.toTypedArray()) { _, i -> hid?.connect(list[i]) }
+            .setItems(list.map { it.name ?: it.address }.toTypedArray()) { _, i -> hid?.connect(list[i]) }
             .show()
     }
 
     private fun mouse(dx: Int, dy: Int, wheel: Int = 0) {
         val h = host ?: return
-        hid?.sendReport(h, 2, byteArrayOf(
-            buttons.toByte(), dx.coerceIn(-127, 127).toByte(),
-            dy.coerceIn(-127, 127).toByte(), wheel.coerceIn(-127, 127).toByte()
-        ))
+        val ok = hid?.sendReport(h, 2, byteArrayOf(buttons.toByte(), dx.coerceIn(-127, 127).toByte(),
+            dy.coerceIn(-127, 127).toByte(), wheel.coerceIn(-127, 127).toByte()))
+        if (ok != true) status.text = "Mouse send fail"
     }
 
-    private fun click(button: Int) {
-        buttons = button
-        mouse(0, 0)
-        buttons = 0
-        mouse(0, 0)
+    private fun keys() {
+        val h = host ?: return
+        val r = ByteArray(8)
+        r[0] = (sticky or held).toByte()
+        down.take(6).forEachIndexed { i, c -> r[i + 2] = c.toByte() }
+        hid?.sendReport(h, 1, r)
     }
 
-    private fun key(code: Int, shift: Boolean = false) {
-        worker.execute {
-            val h = host ?: return@execute
-            val report = ByteArray(8)
-            if (shift) report[0] = 2
-            report[2] = code.toByte()
-            hid?.sendReport(h, 1, report)
-            Thread.sleep(10)
-            hid?.sendReport(h, 1, ByteArray(8))
-            Thread.sleep(10)
+    private fun buzz() {
+        getSystemService(Vibrator::class.java)
+            .vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
+    private fun paint(v: View, on: Boolean) {
+        v.background = GradientDrawable().apply {
+            setColor(if (on) 0xFF00A8E8.toInt() else 0xFF3A3A3C.toInt())
+            cornerRadius = 14f
+            setStroke(3, Color.BLACK)
         }
     }
 
-    private fun type(c: Char) {
-        val plain = "abcdefghijklmnopqrstuvwxyz1234567890\n\u001b\b\t -=[]\\#;'`,./"
-        val shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#\$%^&*()\u0000\u0000\u0000\u0000\u0000_+{}|\u0000:\"~<>?"
-        val p = plain.indexOf(c)
-        val s = shifted.indexOf(c)
-        if (p >= 0) key(p + 4) else if (s >= 0) key(s + 4, true)
-    }
-
-    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+    private fun cap(label: String, press: (Boolean) -> Unit) = TextView(this).apply {
         text = label
-        setOnClickListener { action() }
-    }
-
-    private fun row(vararg views: View) = LinearLayout(this).apply {
-        views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
-    }
-
-    private fun holdButton(label: String, bit: Int) = Button(this).apply {
-        text = label
-        setOnTouchListener { _, e ->
-            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-                buttons = bit
-                mouse(0, 0)
-            } else if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
-                buttons = 0
-                mouse(0, 0)
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        paint(this, false)
+        setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { paint(v, true); buzz(); press(true) }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { paint(v, false); press(false) }
             }
             true
         }
     }
 
-    private fun trackpad() = View(this).apply {
-        setBackgroundColor(0xFF333333.toInt())
-        var x = 0f
-        var y = 0f
-        var restX = 0f
-        var restY = 0f
-        var scroll = 0f
-        var travel = 0f
-        var fingers = 1
-        setOnTouchListener { _, e ->
+    private fun k(label: String, code: Int, w: Float = 1f): Pair<View, Float> = cap(label) { on ->
+        if (on) {
+            down.add(code)
+            keys()
+        } else {
+            down.remove(code)
+            keys()
+            if (sticky != 0) {
+                sticky = 0
+                keys()
+                mods.forEach { paint(it.first, false) }
+            }
+        }
+    } to w
+
+    private fun mod(label: String, bit: Int, w: Float = 1.3f): Pair<View, Float> {
+        var was = false
+        val v = cap(label) {}
+        v.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    x = e.x
-                    y = e.y
+                    was = sticky and bit != 0
+                    held = held or bit
+                    buzz()
+                    keys()
+                    paint(v, true)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    held = held and bit.inv()
+                    sticky = if (was) sticky and bit.inv() else sticky or bit
+                    keys()
+                    mods.forEach { paint(it.first, sticky and it.second != 0) }
+                }
+            }
+            true
+        }
+        mods.add(v to bit)
+        return v to w
+    }
+
+    private fun letters(s: String) = s.map { k(it.uppercase(), it - 'a' + 4) }
+
+    private fun row(list: List<Pair<View, Float>>) = LinearLayout(this).apply {
+        list.forEach { (v, w) -> addView(v, LinearLayout.LayoutParams(0, -1, w)) }
+    }
+
+    private fun column(rows: List<View>) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        rows.forEach { addView(it, LinearLayout.LayoutParams(-1, 0, 1f)) }
+    }
+
+    private fun keyboard(): View {
+        val digits = listOf("1 !", "2 @", "3 #", "4 $", "5 %", "6 ^", "7 &", "8 *", "9 (", "0 )")
+            .mapIndexed { i, s -> k(s, 30 + i) }
+        return column(listOf(
+            listOf(k("esc", 41)) + (1..12).map { k("F$it", 57 + it) } + k("del", 76),
+            listOf(k("` ~", 53)) + digits + listOf(k("- _", 45), k("= +", 46), k("⌫", 42, 2f)),
+            listOf(k("tab", 43, 1.5f)) + letters("qwertyuiop") +
+                listOf(k("[ {", 47), k("] }", 48), k("\\ |", 49, 1.5f)),
+            listOf(k("caps", 57, 1.8f)) + letters("asdfghjkl") +
+                listOf(k("; :", 51), k("' \"", 52), k("return", 40, 2.2f)),
+            listOf(mod("shift", 2, 2.3f)) + letters("zxcvbnm") +
+                listOf(k(", <", 54), k(". >", 55), k("/ ?", 56), k("↑", 82), mod("shift", 32, 1.7f)),
+            listOf(mod("control", 1), mod("option", 4), mod("⌘", 8), k("space", 44, 6f),
+                mod("⌘", 128), mod("option", 64), k("←", 80), k("↓", 81), k("→", 79))
+        ).map { row(it) })
+    }
+
+    inner class Pad : View(this@MainActivity) {
+        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x9900A8E8.toInt() }
+        private val points = mutableListOf<PointF>()
+        private var lx = 0f
+        private var ly = 0f
+        private var rx = 0f
+        private var ry = 0f
+        private var sc = 0f
+        private var travel = 0f
+        private var fingers = 1
+        private var lastTap = 0L
+        private var drag = false
+
+        override fun onDraw(c: Canvas) {
+            c.drawColor(0xFF1C1C1E.toInt())
+            points.forEach { c.drawCircle(it.x, it.y, 70f, dot) }
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            val a = e.actionMasked
+            points.clear()
+            if (a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL) {
+                for (i in 0 until e.pointerCount)
+                    if (a != MotionEvent.ACTION_POINTER_UP || i != e.actionIndex)
+                        points.add(PointF(e.getX(i), e.getY(i)))
+            }
+            when (a) {
+                MotionEvent.ACTION_DOWN -> {
                     travel = 0f
                     fingers = 1
+                    drag = e.eventTime - lastTap < 250
+                    if (drag) { buttons = 1; buzz(); mouse(0, 0) }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> fingers = maxOf(fingers, e.pointerCount)
-                MotionEvent.ACTION_POINTER_UP -> {
-                    val keep = if (e.actionIndex == 0) 1 else 0
-                    x = e.getX(keep)
-                    y = e.getY(keep)
-                }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = e.x - x
-                    val dy = e.y - y
-                    x = e.x
-                    y = e.y
+                    val dx = points[0].x - lx
+                    val dy = points[0].y - ly
                     travel += abs(dx) + abs(dy)
-                    if (e.pointerCount > 1) {
-                        scroll += dy / 30
-                        val step = scroll.toInt()
-                        scroll -= step
-                        if (step != 0) mouse(0, 0, step)
+                    if (points.size > 1) {
+                        sc += dy / 25
+                        val s = sc.toInt()
+                        sc -= s
+                        if (s != 0) mouse(0, 0, s)
                     } else {
-                        restX += dx * 1.3f
-                        restY += dy * 1.3f
-                        val mx = restX.toInt()
-                        val my = restY.toInt()
-                        restX -= mx
-                        restY -= my
+                        rx += dx * 1.4f
+                        ry += dy * 1.4f
+                        val mx = rx.toInt()
+                        val my = ry.toInt()
+                        rx -= mx
+                        ry -= my
                         if (mx != 0 || my != 0) mouse(mx, my)
                     }
                 }
-                MotionEvent.ACTION_UP ->
-                    if (travel < 20 && e.eventTime - e.downTime < 250) click(if (fingers > 1) 2 else 1)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (drag) { buttons = 0; mouse(0, 0) }
+                    if (a == MotionEvent.ACTION_UP && travel < 25 && e.eventTime - e.downTime < 250) {
+                        buzz()
+                        buttons = if (fingers > 1) 2 else 1
+                        mouse(0, 0)
+                        buttons = 0
+                        mouse(0, 0)
+                        lastTap = if (drag || fingers > 1) 0L else e.eventTime
+                    }
+                }
             }
-            true
+            if (points.isNotEmpty()) {
+                lx = points[0].x
+                ly = points[0].y
+            }
+            invalidate()
+            return true
         }
     }
 
-    private fun buildScreen() {
+    private fun click(label: String, bit: Int): Pair<View, Float> = cap(label) { on ->
+        buttons = if (on) bit else 0
+        mouse(0, 0)
+    } to 1f
+
+    private fun build() {
         status = TextView(this).apply {
             text = "Starting..."
-            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
         }
-        val input = EditText(this).apply {
-            hint = "Ekhane type korun (English)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        val board = keyboard()
+        val pad = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(Pad(), LinearLayout.LayoutParams(-1, 0, 5f))
+            addView(row(listOf(click("Left click", 1), click("Right click", 2))),
+                LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        input.addTextChangedListener(object : TextWatcher {
-            var old = ""
-            override fun beforeTextChanged(s: CharSequence, a: Int, b: Int, c: Int) {
-                old = s.toString()
-            }
-            override fun onTextChanged(s: CharSequence, a: Int, b: Int, c: Int) {
-                val now = s.toString()
-                val same = old.commonPrefixWith(now).length
-                repeat(old.length - same) { key(42) }
-                now.substring(same).forEach { type(it) }
-            }
-            override fun afterTextChanged(s: Editable) {}
-        })
-
+        fun show(trackpad: Boolean) {
+            pad.visibility = if (trackpad) View.VISIBLE else View.GONE
+            board.visibility = if (trackpad) View.GONE else View.VISIBLE
+        }
+        val top = row(listOf(
+            status to 2f,
+            cap("Visible") { if (!it) startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)) } to 1f,
+            cap("Connect") { if (!it) connect() } to 1f,
+            cap("Keyboard") { if (!it) show(false) } to 1f,
+            cap("Trackpad") { if (!it) show(true) } to 1f
+        ))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(status)
-            addView(row(
-                button("Visible") { startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)) },
-                button("Connect") { chooseDevice() }
-            ))
-            addView(input)
-            addView(row(button("⌫") { key(42) }, button("Enter") { key(40) },
-                button("Esc") { key(41) }, button("Tab") { key(43) }))
-            addView(row(button("←") { key(80) }, button("↑") { key(82) },
-                button("↓") { key(81) }, button("→") { key(79) }))
-            addView(trackpad(), LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(row(holdButton("Left", 1), holdButton("Right", 2)))
+            setBackgroundColor(Color.BLACK)
+            fitsSystemWindows = true
+            addView(top, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(board, LinearLayout.LayoutParams(-1, 0, 7f))
+            addView(pad, LinearLayout.LayoutParams(-1, 0, 7f))
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            root.setOnApplyWindowInsetsListener { v, insets ->
-                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-                v.setPadding(i.left, i.top, i.right, i.bottom)
-                insets
-            }
-        } else root.fitsSystemWindows = true
         setContentView(root)
-    }
-
-    override fun onDestroy() {
-        hid?.unregisterApp()
-        worker.shutdown()
-        super.onDestroy()
     }
 }
